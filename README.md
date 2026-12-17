@@ -69,8 +69,8 @@ stopped itself about 30 seconds after both tabs left.
   sign-in in your browser. No API token is needed, and nothing goes into the project.
 - An Edgegap account (app.edgegap.com). The free tier is enough: one matchmaker that stops about
   3 hours after each start, one server at a time.
-- Docker logged in to your Edgegap registry (Container Registry page), or GitHub Actions
-  (`.github/workflows/server-image.yml`).
+- An Edgegap API token (dashboard: Account > API tokens) and Docker, for the setup script below, or
+  GitHub Actions (`.github/workflows/server-image.yml`, secret `EDGEGAP_API_TOKEN`).
 - Node.js 22.
 
 On Windows, the Codex CLI's sandbox only allowed reading files here, so step 2 ran with
@@ -90,9 +90,8 @@ Online, against a server you deployed (Edgegap dashboard > Deployments: `wss://<
 http://localhost:5173/?server=wss://<fqdn>:<port>
 ```
 
-With a matchmaker: add [matchmaker/slime-sumo.json](matchmaker/slime-sumo.json)'s profile to your
-matchmaker (use your own app version name), add your page's origin to `allowed_cors_origins`, then
-create `src/config.local.js` (git-ignored):
+With a matchmaker: [Set up with the API](#set-up-with-the-api) creates it and prints its URL and token. Put
+them in `src/config.local.js` (git-ignored):
 
 ```js
 export default { url: 'https://<id>.edgegap.net', token: '<matchmaker auth token>' };
@@ -104,6 +103,89 @@ token in the page, the repo or the image.
 Tests: `node tools/e2e-local.mjs` (local server, two headless Chrome tabs) and
 `node tools/e2e-container.mjs ws://127.0.0.1:<port>` against `docker run -p <port>:7777`.
 
+## Set up with the API
+
+The online mode needs a server image, an app version and a matchmaker in your account. One script
+does all of it with the Edgegap API (v3): it creates your container registry if needed, pushes the
+image with short-lived credentials (deleted after the push), creates the app and a version named with
+a UTC timestamp, creates and starts a matchmaker from [matchmaker/slime-sumo.json](matchmaker/slime-sumo.json)
+and prints its URL and token. It needs Node.js 22 and Docker.
+
+```bash
+export EDGEGAP_API_TOKEN="token <your API token>"
+docker build --platform linux/amd64 -t slime-sumo:local .
+node scripts/edgegap-setup.mjs --image slime-sumo:local --origins https://<user>.github.io
+```
+
+PowerShell: `$env:EDGEGAP_API_TOKEN = "token <your API token>"`, then the same two commands.
+`--origins` adds the origin that serves your page to the matchmaker's `allowed_cors_origins`
+(`http://localhost:5173` is already there). The script is idempotent: it reuses the registry, the app
+and a matchmaker with the same `--name` (default `slime-sumo`). `--app`, `--tag` and `--only` are in
+the script header; `--delete` stops and removes the matchmaker. The free tier runs up to 3 matchmakers
+per organization, and each runs about 3 hours per start.
+
+Copy the printed URL and token into `src/config.local.js`, run `npm run dev` and click **Find Match**.
+To check the whole path with two headless players:
+`MM_URL=<url> MM_TOKEN=<token> node tools/e2e-matchmaker.mjs`.
+
+### The same steps with curl
+
+`$EDGEGAP_API_TOKEN` holds `token <your API token>`; `<tag>` is a UTC timestamp such as `20261217-1530`.
+
+1. **Registry** (idempotent, no body; returns `registry_host` and `project`):
+
+   ```bash
+   curl -X POST https://api.edgegap.com/v3/container-registry -H "Authorization: $EDGEGAP_API_TOKEN"
+   ```
+
+2. **Short-lived credentials** (returns `id`, `username`, `secret`), then log in, tag, push, and delete them:
+
+   ```bash
+   curl -X POST https://api.edgegap.com/v3/container-registry/short-lived-credentials -H "Authorization: $EDGEGAP_API_TOKEN" -H "Content-Type: application/json" -d '{"label":"slime-sumo"}'
+   ```
+
+   ```bash
+   echo "<secret>" | docker login registry.edgegap.com --username "<username>" --password-stdin
+   ```
+
+   ```bash
+   docker build --platform linux/amd64 -t registry.edgegap.com/<project>/slime-sumo-server:<tag> .
+   ```
+
+   ```bash
+   docker push registry.edgegap.com/<project>/slime-sumo-server:<tag>
+   ```
+
+   ```bash
+   curl -X DELETE https://api.edgegap.com/v3/container-registry/short-lived-credentials/<id> -H "Authorization: $EDGEGAP_API_TOKEN"
+   ```
+
+3. **App and version**: 256 CPU units, 512 MB, one port `7777` named `gameport` with protocol WS and TLS Upgrade on, max duration 30 minutes. The script also sets the server's environment variables (`REQUIRE_TICKET=1`, the self-stop timeouts); see its `envs` list.
+
+   ```bash
+   curl -X POST https://api.edgegap.com/v1/app -H "Authorization: $EDGEGAP_API_TOKEN" -H "Content-Type: application/json" -d '{"name":"slime-sumo","is_active":true,"image":"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="}'
+   ```
+
+   ```bash
+   curl -X POST https://api.edgegap.com/v1/app/slime-sumo/version -H "Authorization: $EDGEGAP_API_TOKEN" -H "Content-Type: application/json" -d '{"name":"<tag>","is_active":true,"docker_repository":"registry.edgegap.com","registry_profile":"Edgegap","docker_image":"<project>/slime-sumo-server","docker_tag":"<tag>","req_cpu":256,"req_memory":512,"req_video":0,"max_duration":30,"restart_policy":"never","envs":[{"key":"REQUIRE_TICKET","value":"1","is_secret":false}],"ports":[{"name":"gameport","port":7777,"protocol":"WS","to_check":true,"tls_upgrade":true}]}'
+   ```
+
+4. **Matchmaker**: set `profiles.slime-sumo.application.version` in `matchmaker/slime-sumo.json` to `<tag>` (and add your page's origin to `allowed_cors_origins`), then create the instance with that file (without its `version` field) as `config`, start it, and read its URL and token:
+
+   ```bash
+   curl -X POST https://api.edgegap.com/v3/managed-services/matchmaking/instances -H "Authorization: $EDGEGAP_API_TOKEN" -H "Content-Type: application/json" -d '{"name":"slime-sumo","config":<contents of matchmaker/slime-sumo.json>,"tier":"free","location":null,"service_version":"3.3.3"}'
+   ```
+
+   ```bash
+   curl -X POST https://api.edgegap.com/v3/managed-services/matchmaking/instances/<id>/start -H "Authorization: $EDGEGAP_API_TOKEN"
+   ```
+
+   ```bash
+   curl https://api.edgegap.com/v3/managed-services/matchmaking/instances/<id>/access -H "Authorization: $EDGEGAP_API_TOKEN"
+   ```
+
+Prefer the dashboard? Container Registry, Applications and Matchmakers there offer the same steps.
+
 ## Keep Codex on track
 
 Copy the Edgegap section from
@@ -113,8 +195,8 @@ ask before deploying.
 
 ## Clean up
 
-Each server stops itself. When you're done: stop the matchmaker, and delete the app version and
-image if you don't need them.
+Each server stops itself. When you're done: `node scripts/edgegap-setup.mjs --delete` stops and removes the
+matchmaker; delete the app version and image if you don't need them.
 
 ## Licence
 
