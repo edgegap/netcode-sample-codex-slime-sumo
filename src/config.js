@@ -1,5 +1,5 @@
-// Matchmaker settings for Find Match: the API URL and the client Auth Token from the Edgegap
-// dashboard (Matchmaker page). Matchmaker Auth Tokens are made for browser clients; never put an
+// Matchmaker settings for Find Match: the API URL and the client Auth Token (printed by
+// scripts/edgegap-setup.mjs, or on the dashboard Matchmaker page). Matchmaker Auth Tokens are made for browser clients; never put an
 // Edgegap API token here.
 //
 // Don't edit this file: put your values in src/config.local.js (git-ignored, same shape):
